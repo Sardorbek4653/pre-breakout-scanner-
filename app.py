@@ -51,6 +51,16 @@ max_stocks = st.sidebar.selectbox(
 )
 require_trend = st.sidebar.checkbox("EMA20 > EMA50 sharti", False)
 
+st.sidebar.divider()
+st.sidebar.header("4H Channel Scanner qamrovi")
+channel_scope = st.sidebar.selectbox(
+    "Qancha aksiya tekshirilsin?",
+    ["Barcha mavjud aksiyalar", "500", "1000", "2000", "5000"],
+    index=0,
+    help="Barcha mavjud aksiyalar tanlansa, Yahoo screener qaytargan barcha mos NASDAQ/NYSE aksiyalari olinadi. Juda uzoq davom etishi mumkin."
+)
+channel_limit = None if channel_scope == "Barcha mavjud aksiyalar" else int(channel_scope)
+
 if min_cap_b > max_cap_b:
     st.sidebar.error("Min Market Cap Max qiymatidan katta bo'lishi mumkin emas.")
 
@@ -68,6 +78,10 @@ def get_stock_sector(ticker):
 
 
 def get_universe(limit, min_market_cap, max_market_cap):
+    """
+    limit=None bo'lsa Yahoo screener qaytargan barcha mos aksiyalarni
+    sahifalab oladi. limit son bo'lsa shu miqdorgacha oladi.
+    """
     query = EquityQuery("and", [
         EquityQuery("eq", ["region", "us"]),
         EquityQuery("gte", ["intradaymarketcap", min_market_cap]),
@@ -77,9 +91,13 @@ def get_universe(limit, min_market_cap, max_market_cap):
 
     stocks = []
     offset = 0
+    page_size = 250
 
-    while len(stocks) < limit:
-        size = min(250, limit - len(stocks))
+    while True:
+        if limit is not None and len(stocks) >= limit:
+            break
+
+        size = page_size if limit is None else min(page_size, limit - len(stocks))
         data = yf.screen(
             query,
             offset=offset,
@@ -90,12 +108,21 @@ def get_universe(limit, min_market_cap, max_market_cap):
         quotes = data.get("quotes", [])
         if not quotes:
             break
+
         stocks.extend(quotes)
         offset += len(quotes)
+
         if len(quotes) < size:
             break
 
-    return stocks[:limit]
+    unique = {}
+    for item in stocks:
+        symbol = item.get("symbol")
+        if symbol:
+            unique[symbol] = item
+
+    result = list(unique.values())
+    return result if limit is None else result[:limit]
 
 
 def filter_by_sector(universe, sectors):
@@ -411,7 +438,7 @@ with channel_tab:
 
     st.markdown("#### Watchlist — faqat o'zingiz tanlagan tickerlar")
     if "channel_watchlist" not in st.session_state:
-        st.session_state.channel_watchlist = ["AAPL", "MSFT", "NVDA"]
+        st.session_state.channel_watchlist = []
 
     watch_input = st.text_input(
         "Ticker qo'shish (masalan: SNDK, ORCL, TER)",
@@ -457,65 +484,84 @@ with channel_tab:
         "qayta kiritish kerak bo'lishi mumkin."
     )
 
-    if st.button("🔍 WATCHLIST'DAGI AKSIYALARNI TEKSHIRISH", key="channel_scan"):
-        symbols = st.session_state.channel_watchlist
-        if not symbols:
-            st.warning("Avval Watchlist'ga kamida bitta ticker qo'shing.")
-        else:
+    st.info(
+        "Kanal qidiruvi butun tanlangan bozor universumida ishlaydi. "
+        "Watchlist esa faqat siz tanlagan tickerlar uchun signal chiqarishni belgilaydi."
+    )
+
+    if st.button("🌎 BUTUN BOZORDA 4H KANALLARNI SKANERLASH", key="channel_scan"):
+        if min_cap_b > max_cap_b:
+            st.error("Min Market Cap Max Market Cap'dan katta!")
+            st.stop()
+
+        try:
+            with st.spinner("NASDAQ + NYSE aksiyalari ro'yxati olinmoqda..."):
+                market_universe = get_universe(
+                    channel_limit, min_cap, max_cap
+                )
+
+            if not market_universe:
+                st.error("Yahoo Finance'dan aksiya ro'yxati olinmadi.")
+                st.stop()
+
+            st.success(
+                f"Bozor skaneri uchun {len(market_universe)} ta aksiya olindi."
+            )
+
+            if selected_sectors:
+                with st.spinner("Bozor aksiyalari sektor bo'yicha saralanmoqda..."):
+                    market_universe = filter_by_sector(
+                        market_universe, selected_sectors
+                    )
+                st.info(
+                    f"Sektor filtridan keyin {len(market_universe)} ta aksiya qoldi."
+                )
+
+            # Watchlist tickerlari market-cap/sector filtridan tashqarida
+            # bo'lsa ham, ular alohida tekshiriladi.
+            market_symbols = {
+                item.get("symbol") for item in market_universe
+                if item.get("symbol")
+            }
+            extra_watchlist = [
+                {"symbol": symbol}
+                for symbol in st.session_state.channel_watchlist
+                if symbol not in market_symbols
+            ]
+            scan_universe = market_universe + extra_watchlist
+
+            if extra_watchlist:
+                st.caption(
+                    "Bozor filtridan tashqaridagi Watchlist tickerlar ham qo'shildi: "
+                    + ", ".join(item["symbol"] for item in extra_watchlist)
+                )
+
             channel_results, channel_diagnostics = [], []
             progress = st.progress(0)
             status = st.empty()
 
-            for i, ticker in enumerate(symbols):
+            for i, stock in enumerate(scan_universe):
+                ticker = stock.get("symbol")
+                if not ticker:
+                    continue
+
                 try:
-                    with st.spinner(f"{ticker} 4H ma'lumotlari yuklanmoqda..."):
-                        bars = get_4h_data(ticker)
-                    result, reason = detect_price_channel(bars, ticker, proximity)
-                    if result:
-                        channel_results.append(result)
-                    channel_diagnostics.append({"Ticker": ticker, "Holat": reason})
-                except Exception as e:
-                    channel_diagnostics.append({
-                        "Ticker": ticker, "Holat": "Xatolik: " + str(e)[:100]
-                    })
-                progress.progress((i + 1) / len(symbols))
-                status.write(f"Tekshirildi: {ticker} ({i+1}/{len(symbols)})")
-
-            st.markdown("#### Topilgan kanallar")
-            if channel_results:
-                channel_df = pd.DataFrame(channel_results)
-                channel_df = channel_df.sort_values(
-                    "Pastki chiziqqacha %", ascending=True
-                )
-                st.dataframe(channel_df, use_container_width=True, hide_index=True)
-                near_df = channel_df[channel_df["Pastki chiziqqa yaqin"] == "HA"]
-                if not near_df.empty:
-                    st.warning(
-                        f"{len(near_df)} ta ticker pastki kanal chizig'iga yaqin. "
-                        "Bu avtomatik xarid signali emas — narx reaksiyasini tasdiqlang."
+                    bars = get_4h_data(ticker)
+                    result, reason = detect_price_channel(
+                        bars, ticker, proximity
                     )
-                else:
-                    st.info("Hozircha pastki kanal chizig'iga yaqin ticker topilmadi.")
+                    if result:
+                        result["Watchlist"] = (
+                            "Ha" if ticker in st.session_state.channel_watchlist
+                            else "Yo'q"
+                        )
+                        channel_results.append(result)
 
-                st.download_button(
-                    "📥 Kanal natijalarini CSV yuklab olish",
-                    channel_df.to_csv(index=False),
-                    "price_channel_results.csv",
-                    "text/csv"
-                )
-            else:
-                st.warning("Watchlist'dagi aksiyalarda tasdiqlangan kanal topilmadi.")
-
-            st.markdown("#### Tekshiruv diagnostikasi")
-            st.dataframe(
-                pd.DataFrame(channel_diagnostics),
-                use_container_width=True,
-                hide_index=True
-            )
-
-st.divider()
-st.caption(
-    "Ma'lumot manbai: Yahoo Finance. 4H shamlar 1H ma'lumotlardan yig'iladi; "
-    "Yahoo intraday ma'lumotlari kechikishi yoki to'liq bo'lmasligi mumkin. "
-    "Bu scanner investitsion maslahat yoki kafolatlangan savdo signali emas."
-                )
+                    channel_diagnostics.append({
+                        "Ticker": ticker,
+                        "Watchlist": (
+                            "Ha" if ticker in st.session_state.channel_watchlist
+                            else "Yo'q"
+                        ),
+                        "Holat": reason
+             
