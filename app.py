@@ -1,4 +1,3 @@
-
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -13,27 +12,19 @@ st.set_page_config(
 )
 
 st.title("📈 US PRE-BREAKOUT SCANNER")
-st.caption("NASDAQ + NYSE | Custom Market Cap | Daily")
+st.caption("NASDAQ + NYSE | Custom Market Cap | Daily + 4H Price Channels")
 
-# =========================
-# SIDEBAR SETTINGS
-# =========================
+# =========================================================
+# SIDEBAR SETTINGS — DAILY PRE-BREAKOUT SCANNER
+# =========================================================
 
-st.sidebar.header("Scanner sozlamalari")
+st.sidebar.header("Daily Scanner sozlamalari")
 
-# Sector tanlash
 sector_options = [
-    "Technology",
-    "Healthcare",
-    "Financial Services",
-    "Consumer Cyclical",
-    "Consumer Defensive",
-    "Industrials",
-    "Energy",
-    "Basic Materials",
-    "Communication Services",
-    "Real Estate",
-    "Utilities"
+    "Technology", "Healthcare", "Financial Services",
+    "Consumer Cyclical", "Consumer Defensive", "Industrials",
+    "Energy", "Basic Materials", "Communication Services",
+    "Real Estate", "Utilities"
 ]
 
 selected_sectors = st.sidebar.multiselect(
@@ -42,107 +33,33 @@ selected_sectors = st.sidebar.multiselect(
     default=[]
 )
 
-# Custom Market Cap
 st.sidebar.subheader("Market Cap ($ Billion)")
-
 min_cap_b = st.sidebar.number_input(
-    "Min Market Cap ($B)",
-    min_value=0.0,
-    value=1.0,
-    step=0.5
+    "Min Market Cap ($B)", min_value=0.0, value=1.0, step=0.5
 )
-
 max_cap_b = st.sidebar.number_input(
-    "Max Market Cap ($B)",
-    min_value=0.0,
-    value=500.0,
-    step=5.0
+    "Max Market Cap ($B)", min_value=0.0, value=500.0, step=5.0
 )
 
 min_cap = int(min_cap_b * 1_000_000_000)
 max_cap = int(max_cap_b * 1_000_000_000)
 
-# Resistance
-distance_limit = st.sidebar.slider(
-    "Resistance masofasi (%)",
-    1.0, 10.0, 5.0
-)
-
-# Consolidation
-range_limit = st.sidebar.slider(
-    "Konsolidatsiya diapazoni (%)",
-    3.0, 25.0, 15.0
-)
-
-# Scan limit
+distance_limit = st.sidebar.slider("Resistance masofasi (%)", 1.0, 10.0, 5.0)
+range_limit = st.sidebar.slider("Konsolidatsiya diapazoni (%)", 3.0, 25.0, 15.0)
 max_stocks = st.sidebar.selectbox(
-    "Tekshiriladigan aksiyalar soni",
-    [250, 500, 750, 1000],
-    index=1
+    "Tekshiriladigan aksiyalar soni", [250, 500, 750, 1000], index=1
 )
-
-# Trend filter
-require_trend = st.sidebar.checkbox(
-    "EMA20 > EMA50 sharti",
-    False
-)
-
-# =========================
-# VALIDATION
-# =========================
+require_trend = st.sidebar.checkbox("EMA20 > EMA50 sharti", False)
 
 if min_cap_b > max_cap_b:
     st.sidebar.error("Min Market Cap Max qiymatidan katta bo'lishi mumkin emas.")
 
-# =========================
-# GET STOCK UNIVERSE
-# =========================
-
-def get_universe(limit, min_cap, max_cap):
-
-    query = EquityQuery("and", [
-        EquityQuery("eq", ["region", "us"]),
-        EquityQuery("gte", ["intradaymarketcap", min_cap]),
-        EquityQuery("lte", ["intradaymarketcap", max_cap]),
-        EquityQuery("is-in", ["exchange", "NMS", "NYQ"])
-    ])
-
-    stocks = []
-    offset = 0
-
-    while len(stocks) < limit:
-
-        size = min(250, limit - len(stocks))
-
-        data = yf.screen(
-            query,
-            offset=offset,
-            size=size,
-            sortField="intradaymarketcap",
-            sortAsc=False
-        )
-
-        quotes = data.get("quotes", [])
-
-        if not quotes:
-            break
-
-        stocks.extend(quotes)
-        offset += len(quotes)
-
-        if len(quotes) < size:
-            break
-
-    return stocks[:limit]
-
-
-# =========================
-# GET SECTOR
-# =========================
+# =========================================================
+# SHARED DATA HELPERS
+# =========================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_stock_sector(ticker):
-
     try:
         info = yf.Ticker(ticker).get_info()
         return info.get("sector", "Unknown")
@@ -150,140 +67,117 @@ def get_stock_sector(ticker):
         return "Unknown"
 
 
-def filter_by_sector(universe, selected_sectors):
+def get_universe(limit, min_market_cap, max_market_cap):
+    query = EquityQuery("and", [
+        EquityQuery("eq", ["region", "us"]),
+        EquityQuery("gte", ["intradaymarketcap", min_market_cap]),
+        EquityQuery("lte", ["intradaymarketcap", max_market_cap]),
+        EquityQuery("is-in", ["exchange", "NMS", "NYQ"])
+    ])
 
-    # Hech qanday sektor tanlanmasa - barcha aksiyalar
-    if not selected_sectors:
+    stocks = []
+    offset = 0
+
+    while len(stocks) < limit:
+        size = min(250, limit - len(stocks))
+        data = yf.screen(
+            query,
+            offset=offset,
+            size=size,
+            sortField="intradaymarketcap",
+            sortAsc=False
+        )
+        quotes = data.get("quotes", [])
+        if not quotes:
+            break
+        stocks.extend(quotes)
+        offset += len(quotes)
+        if len(quotes) < size:
+            break
+
+    return stocks[:limit]
+
+
+def filter_by_sector(universe, sectors):
+    if not sectors:
         return universe
 
     filtered = []
-
     for stock in universe:
-
         ticker = stock.get("symbol")
-
-        if not ticker:
-            continue
-
-        sector = get_stock_sector(ticker)
-
-        if sector in selected_sectors:
+        if ticker and get_stock_sector(ticker) in sectors:
             filtered.append(stock)
-
     return filtered
 
 
-# =========================
-# ANALYZE STOCK
-# =========================
+# =========================================================
+# DAILY PRE-BREAKOUT ANALYSIS
+# =========================================================
 
-def analyze(ticker):
-
+def analyze_daily(ticker):
     df = yf.Ticker(ticker).history(
-        period="6mo",
-        interval="1d",
-        auto_adjust=True
+        period="6mo", interval="1d", auto_adjust=True
     )
 
     if df.empty or len(df) < 55:
         return None, "Ma'lumot yetarli emas"
 
-    close = df["Close"]
-    high = df["High"]
-    low = df["Low"]
-    volume = df["Volume"]
-
+    close, high, low, volume = df["Close"], df["High"], df["Low"], df["Volume"]
     price = float(close.iloc[-1])
 
-    # Resistance
     resistance = high.shift(1).rolling(20).max().iloc[-1]
-
     if pd.isna(resistance) or resistance <= 0:
         return None, "Resistance aniqlanmadi"
 
     distance = (resistance - price) / resistance * 100
-
-    # EMA
     ema20 = close.ewm(span=20).mean().iloc[-1]
     ema50 = close.ewm(span=50).mean().iloc[-1]
 
-    # RSI
     delta = close.diff()
-
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = -delta.clip(upper=0).rolling(14).mean()
-
     rs = gain / loss.replace(0, np.nan)
-    rsi = 100 - (100 / (1 + rs))
+    rsi_value = (100 - (100 / (1 + rs))).iloc[-1]
 
-    rsi_value = rsi.iloc[-1]
-
-    # Volume
     avg_volume = volume.iloc[-21:-1].mean()
-
-    volume_ratio = (
-        volume.iloc[-1] / avg_volume
-        if avg_volume > 0 else 0
-    )
-
-    # Consolidation range
-    range_pct = (
-        (high.iloc[-10:].max() - low.iloc[-10:].min())
-        / price * 100
-    )
+    volume_ratio = volume.iloc[-1] / avg_volume if avg_volume and avg_volume > 0 else 0
+    range_pct = (high.iloc[-10:].max() - low.iloc[-10:].min()) / price * 100
 
     reasons = []
-
     if distance <= 0:
         reasons.append("Resistance buzilgan")
     elif distance > distance_limit:
         reasons.append("Resistance uzoq")
-
     if range_pct > range_limit:
         reasons.append("Konsolidatsiya zaif")
-
     if require_trend and ema20 <= ema50:
         reasons.append("EMA trend mos emas")
 
     if reasons:
         return None, ", ".join(reasons)
 
-    # =========================
-    # SCORE
-    # =========================
-
     score = 0
-
     if distance <= 2:
         score += 30
     elif distance <= 3:
         score += 25
     else:
         score += 15
-
     if ema20 > ema50:
         score += 20
-
     if pd.notna(rsi_value) and 50 <= rsi_value <= 70:
         score += 20
-
     if volume_ratio >= 1.2:
         score += 15
-
     if range_pct <= 8:
         score += 15
-
-    # =========================
-    # RESULT
-    # =========================
 
     return {
         "Ticker": ticker,
         "Narx": round(price, 2),
         "Resistance": round(float(resistance), 2),
         "Masofa %": round(float(distance), 2),
-        "RSI": round(float(rsi_value), 1)
-        if pd.notna(rsi_value) else None,
+        "RSI": round(float(rsi_value), 1) if pd.notna(rsi_value) else None,
         "Volume x": round(float(volume_ratio), 2),
         "EMA20 > EMA50": "Ha" if ema20 > ema50 else "Yo'q",
         "Range %": round(float(range_pct), 2),
@@ -291,156 +185,337 @@ def analyze(ticker):
     }, "Nomzod"
 
 
-# =========================
-# SCANNER BUTTON
-# =========================
+# =========================================================
+# 4H PRICE CHANNEL DETECTION
+# =========================================================
 
-scan_button = st.button("🚀 AKSIYALARNI SKANERLASH")
+@st.cache_data(ttl=900, show_spinner=False)
+def get_4h_data(ticker):
+    """
+    Yahoo Finance'dan 1 soatlik ma'lumot olib, 4 soatlik shamga yig'adi.
+    Yahoo 4h intervalini barcha holatda bermagani uchun 1h ishlatiladi.
+    """
+    raw = yf.Ticker(ticker).history(
+        period="60d", interval="1h", auto_adjust=True,
+        prepost=False
+    )
+    if raw.empty:
+        return pd.DataFrame()
 
-if scan_button:
+    raw = raw[~raw.index.duplicated(keep="last")].sort_index()
+    # AQSH muntazam savdo sessiyasi: 09:30–16:00 New York vaqti.
+    # Har bir sessiya alohida yig'iladi; 4 soatlik to'liq sham va
+    # sessiya oxiridagi qisqa sham alohida ko'rinishi mumkin.
+    frames = []
+    for _, day in raw.groupby(raw.index.date):
+        if day.empty:
+            continue
+        day = day.between_time("09:30", "16:00", inclusive="left")
+        if day.empty:
+            continue
+        bars = day.resample(
+            "4h", origin="start_day", offset="9h30min",
+            label="right", closed="left"
+        ).agg({
+            "Open": "first", "High": "max", "Low": "min",
+            "Close": "last", "Volume": "sum"
+        }).dropna(subset=["Open", "High", "Low", "Close"])
+        frames.append(bars)
 
-    if min_cap_b > max_cap_b:
-        st.error("Min Market Cap Max Market Cap'dan katta!")
-        st.stop()
+    if not frames:
+        return pd.DataFrame()
 
-    try:
+    result = pd.concat(frames).sort_index()
+    return result.dropna()
 
-        with st.spinner("Yahoo Finance aksiyalar ro'yxatini yuklamoqda..."):
 
-            universe = get_universe(
-                max_stocks,
-                min_cap,
-                max_cap
-            )
+def find_pivots(series, left=2, right=2, high_pivot=True):
+    values = series.to_numpy(dtype=float)
+    points = []
+    for i in range(left, len(values) - right):
+        window = values[i-left:i+right+1]
+        if high_pivot and values[i] == np.max(window):
+            points.append(i)
+        elif not high_pivot and values[i] == np.min(window):
+            points.append(i)
+    return points
 
-        if not universe:
-            st.error(
-                "Aksiyalar ro'yxati kelmadi. "
-                "Keyinroq qayta urinib ko'ring."
-            )
+
+def detect_price_channel(df, ticker, proximity_pct=2.0):
+    if df.empty or len(df) < 25:
+        return None, "4H ma'lumot yetarli emas"
+
+    # Hozir shakllanayotgan oxirgi shamdan foydalanmaslik uchun
+    # faqat yakunlangan shamlar olinadi. Yahoo vaqt belgisi kechikishi
+    # mumkin; shuning uchun bu natija real-time kafolat emas.
+    data = df.copy().tail(80)
+    if len(data) < 25:
+        return None, "Shamlar soni kam"
+
+    highs = find_pivots(data["High"], high_pivot=True)
+    lows = find_pivots(data["Low"], high_pivot=False)
+
+    if len(highs) < 2 or len(lows) < 2:
+        return None, "Kamida 2 ta swing high va 2 ta swing low topilmadi"
+
+    # Eng so'nggi 5 ta pivotning har biridan regressiya chizig'i olinadi.
+    hi_idx = np.array(highs[-5:], dtype=float)
+    lo_idx = np.array(lows[-5:], dtype=float)
+    hi_y = data["High"].iloc[hi_idx.astype(int)].to_numpy(dtype=float)
+    lo_y = data["Low"].iloc[lo_idx.astype(int)].to_numpy(dtype=float)
+
+    upper_slope, upper_intercept = np.polyfit(hi_idx, hi_y, 1)
+    lower_slope, lower_intercept = np.polyfit(lo_idx, lo_y, 1)
+
+    x_now = len(data) - 1
+    upper_now = upper_slope * x_now + upper_intercept
+    lower_now = lower_slope * x_now + lower_intercept
+
+    if not np.isfinite(upper_now) or not np.isfinite(lower_now) or upper_now <= lower_now:
+        return None, "Kanal chiziqlari to'g'ri joylashmagan"
+
+    price = float(data["Close"].iloc[-1])
+    if price <= 0:
+        return None, "Narx xato"
+
+    width_pct = (upper_now - lower_now) / price * 100
+    if width_pct < 1.0 or width_pct > 30.0:
+        return None, "Kanal kengligi me'yordan tashqarida"
+
+    # Ikki trendline parallel bo'lishi kerak: narxga nisbatan slope farqi.
+    slope_gap_pct = abs(upper_slope - lower_slope) / price * 100
+    if slope_gap_pct > 0.20:
+        return None, "Yuqori va pastki chiziqlar parallel emas"
+
+    avg_slope_pct = ((upper_slope + lower_slope) / 2) / price * 100
+    if avg_slope_pct > 0.03:
+        direction = "Ko'tariluvchi"
+    elif avg_slope_pct < -0.03:
+        direction = "Tushuvchi"
+    else:
+        direction = "Gorizontal"
+
+    # Pivotlar chiziqqa qanchalik yaqin joylashganini tekshirish.
+    upper_fit = upper_slope * hi_idx + upper_intercept
+    lower_fit = lower_slope * lo_idx + lower_intercept
+    upper_error = np.mean(np.abs(hi_y - upper_fit) / hi_y) * 100
+    lower_error = np.mean(np.abs(lo_y - lower_fit) / lo_y) * 100
+    if upper_error > 2.5 or lower_error > 2.5:
+        return None, "Swing nuqtalari trendline'ga mos kelmadi"
+
+    distance_lower = (price - lower_now) / lower_now * 100
+    near_lower = -0.5 <= distance_lower <= proximity_pct
+
+    return {
+        "Ticker": ticker,
+        "Yo'nalish": direction,
+        "4H Close": round(price, 2),
+        "Pastki chiziq": round(float(lower_now), 2),
+        "Yuqori chiziq": round(float(upper_now), 2),
+        "Pastki chiziqqacha %": round(float(distance_lower), 2),
+        "Kanal kengligi %": round(float(width_pct), 2),
+        "Swing High": len(highs),
+        "Swing Low": len(lows),
+        "Pastki chiziqqa yaqin": "HA" if near_lower else "Yo'q"
+    }, "Kanal topildi"
+
+
+# =========================================================
+# TABS
+# =========================================================
+
+daily_tab, channel_tab = st.tabs([
+    "📈 Daily Pre-Breakout Scanner",
+    "📐 4H Price Channel Scanner"
+])
+
+with daily_tab:
+    st.subheader("Daily Pre-Breakout")
+    st.caption("Oldingi kundalik scanner filtrlari va Score tizimi saqlangan.")
+
+    if st.button("🚀 AKSIYALARNI SKANERLASH", key="daily_scan"):
+        if min_cap_b > max_cap_b:
+            st.error("Min Market Cap Max Market Cap'dan katta!")
             st.stop()
 
-        st.success(
-            f"{len(universe)} ta aksiya Market Cap filtri bo'yicha olindi."
-        )
+        try:
+            with st.spinner("Yahoo Finance aksiyalar ro'yxatini yuklamoqda..."):
+                universe = get_universe(max_stocks, min_cap, max_cap)
 
-        # Sector filter
-        if selected_sectors:
+            if not universe:
+                st.error("Aksiyalar ro'yxati kelmadi. Keyinroq qayta urinib ko'ring.")
+                st.stop()
 
-            with st.spinner("Sektorlar tekshirilmoqda..."):
+            st.success(f"{len(universe)} ta aksiya Market Cap filtri bo'yicha olindi.")
 
-                universe = filter_by_sector(
-                    universe,
-                    selected_sectors
+            if selected_sectors:
+                with st.spinner("Sektorlar tekshirilmoqda..."):
+                    universe = filter_by_sector(universe, selected_sectors)
+                st.info(f"Sektor filtridan keyin {len(universe)} ta aksiya qoldi.")
+
+            if not universe:
+                st.warning("Tanlangan sektorda aksiyalar topilmadi.")
+                st.stop()
+
+            results, diagnostics = [], []
+            progress = st.progress(0)
+            status = st.empty()
+
+            for i, stock in enumerate(universe):
+                ticker = stock.get("symbol")
+                if ticker:
+                    try:
+                        result, reason = analyze_daily(ticker)
+                        if result:
+                            results.append(result)
+                        diagnostics.append({"Ticker": ticker, "Holat": reason})
+                    except Exception as e:
+                        diagnostics.append({
+                            "Ticker": ticker, "Holat": "Xatolik: " + str(e)[:100]
+                        })
+                progress.progress((i + 1) / len(universe))
+                status.write(f"Tekshirilmoqda: {ticker} ({i+1}/{len(universe)})")
+
+            st.subheader("🎯 PRE-BREAKOUT NOMZODLARI")
+            if results:
+                result_df = pd.DataFrame(results).sort_values("Score", ascending=False)
+                st.success(f"{len(results)} ta nomzod topildi.")
+                st.dataframe(result_df, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "📥 Natijalarni CSV yuklab olish",
+                    result_df.to_csv(index=False),
+                    "pre_breakout_results.csv",
+                    "text/csv"
                 )
+            else:
+                st.warning("Mos aksiya topilmadi.")
 
-            st.info(
-                f"Sektor filtridan keyin {len(universe)} ta aksiya qoldi."
+            st.subheader("🔎 Tekshiruv diagnostikasi")
+            st.dataframe(pd.DataFrame(diagnostics), use_container_width=True, hide_index=True)
+            st.caption(
+                f"Market Cap: ${min_cap_b:g}B – ${max_cap_b:g}B | "
+                f"Sektor: {', '.join(selected_sectors) if selected_sectors else 'All Sectors'} | "
+                "Yahoo Finance | Daily"
             )
+        except Exception as e:
+            st.error(f"Scanner xatoligi: {str(e)}")
 
-        if not universe:
-            st.warning("Tanlangan sektorda aksiyalar topilmadi.")
-            st.stop()
 
-        results = []
-        diagnostics = []
+with channel_tab:
+    st.subheader("📐 4H PRICE CHANNEL SCANNER")
+    st.write(
+        "Bu bo'lim 4 soatlik shamlar asosida ko'tariluvchi, tushuvchi va "
+        "gorizontal kanallarni qidiradi. Kanalda kamida 2 ta swing high "
+        "va 2 ta swing low bo'lishi shart."
+    )
 
-        progress = st.progress(0)
-        status = st.empty()
+    st.markdown("#### Watchlist — faqat o'zingiz tanlagan tickerlar")
+    if "channel_watchlist" not in st.session_state:
+        st.session_state.channel_watchlist = ["AAPL", "MSFT", "NVDA"]
 
-        # =========================
-        # ANALYSIS LOOP
-        # =========================
+    watch_input = st.text_input(
+        "Ticker qo'shish (masalan: SNDK, ORCL, TER)",
+        placeholder="Ticker yozing"
+    )
+    add_col, clear_col = st.columns([1, 1])
+    with add_col:
+        if st.button("➕ Watchlist'ga qo'shish"):
+            symbol = watch_input.strip().upper()
+            if symbol and symbol not in st.session_state.channel_watchlist:
+                st.session_state.channel_watchlist.append(symbol)
+                st.success(f"{symbol} Watchlist'ga qo'shildi.")
+            elif symbol:
+                st.info("Bu ticker Watchlist'da bor.")
+    with clear_col:
+        if st.button("🗑 Watchlist'ni tozalash"):
+            st.session_state.channel_watchlist = []
 
-        for i, stock in enumerate(universe):
+    st.write(
+        "Watchlist: " +
+        (", ".join(st.session_state.channel_watchlist)
+         if st.session_state.channel_watchlist else "Hozircha bo'sh")
+    )
 
-            ticker = stock.get("symbol")
+    remove_symbol = st.selectbox(
+        "Watchlist'dan ticker o'chirish",
+        ["— tanlang —"] + st.session_state.channel_watchlist
+    )
+    if st.button("Tanlangan tickerni o'chirish"):
+        if remove_symbol != "— tanlang —":
+            st.session_state.channel_watchlist.remove(remove_symbol)
+            st.rerun()
 
-            if not ticker:
-                continue
+    proximity = st.slider(
+        "Pastki kanal chizig'iga yaqinlik chegarasi (%)",
+        min_value=0.5, max_value=5.0, value=2.0, step=0.5,
+        help="Narx pastki trendline'dan shu foiz yoki undan kam masofada bo'lsa, yaqin deb belgilanadi."
+    )
 
-            try:
+    st.caption(
+        "Hozircha Telegram ulanmagan. Natijalar faqat shu sahifada ko'rsatiladi. "
+        "Watchlist Streamlit session davomida saqlanadi; sahifa/session yangilanganda "
+        "qayta kiritish kerak bo'lishi mumkin."
+    )
 
-                result, reason = analyze(ticker)
+    if st.button("🔍 WATCHLIST'DAGI AKSIYALARNI TEKSHIRISH", key="channel_scan"):
+        symbols = st.session_state.channel_watchlist
+        if not symbols:
+            st.warning("Avval Watchlist'ga kamida bitta ticker qo'shing.")
+        else:
+            channel_results, channel_diagnostics = [], []
+            progress = st.progress(0)
+            status = st.empty()
 
-                if result:
-                    results.append(result)
+            for i, ticker in enumerate(symbols):
+                try:
+                    with st.spinner(f"{ticker} 4H ma'lumotlari yuklanmoqda..."):
+                        bars = get_4h_data(ticker)
+                    result, reason = detect_price_channel(bars, ticker, proximity)
+                    if result:
+                        channel_results.append(result)
+                    channel_diagnostics.append({"Ticker": ticker, "Holat": reason})
+                except Exception as e:
+                    channel_diagnostics.append({
+                        "Ticker": ticker, "Holat": "Xatolik: " + str(e)[:100]
+                    })
+                progress.progress((i + 1) / len(symbols))
+                status.write(f"Tekshirildi: {ticker} ({i+1}/{len(symbols)})")
 
-                diagnostics.append({
-                    "Ticker": ticker,
-                    "Holat": reason
-                })
+            st.markdown("#### Topilgan kanallar")
+            if channel_results:
+                channel_df = pd.DataFrame(channel_results)
+                channel_df = channel_df.sort_values(
+                    "Pastki chiziqqacha %", ascending=True
+                )
+                st.dataframe(channel_df, use_container_width=True, hide_index=True)
+                near_df = channel_df[channel_df["Pastki chiziqqa yaqin"] == "HA"]
+                if not near_df.empty:
+                    st.warning(
+                        f"{len(near_df)} ta ticker pastki kanal chizig'iga yaqin. "
+                        "Bu avtomatik xarid signali emas — narx reaksiyasini tasdiqlang."
+                    )
+                else:
+                    st.info("Hozircha pastki kanal chizig'iga yaqin ticker topilmadi.")
 
-            except Exception as e:
+                st.download_button(
+                    "📥 Kanal natijalarini CSV yuklab olish",
+                    channel_df.to_csv(index=False),
+                    "price_channel_results.csv",
+                    "text/csv"
+                )
+            else:
+                st.warning("Watchlist'dagi aksiyalarda tasdiqlangan kanal topilmadi.")
 
-                diagnostics.append({
-                    "Ticker": ticker,
-                    "Holat": "Xatolik: " + str(e)[:100]
-                })
-
-            progress.progress((i + 1) / len(universe))
-
-            status.write(
-                f"Tekshirilmoqda: {ticker} ({i+1}/{len(universe)})"
-            )
-
-        # =========================
-        # RESULTS
-        # =========================
-
-        st.subheader("🎯 PRE-BREAKOUT NOMZODLARI")
-
-        if results:
-
-            result_df = pd.DataFrame(results)
-
-            result_df = result_df.sort_values(
-                "Score",
-                ascending=False
-            )
-
-            st.success(
-                f"{len(results)} ta nomzod topildi."
-            )
-
+            st.markdown("#### Tekshiruv diagnostikasi")
             st.dataframe(
-                result_df,
+                pd.DataFrame(channel_diagnostics),
                 use_container_width=True,
                 hide_index=True
             )
 
-            st.download_button(
-                "📥 Natijalarni CSV yuklab olish",
-                result_df.to_csv(index=False),
-                "pre_breakout_results.csv",
-                "text/csv"
-            )
-
-        else:
-
-            st.warning("Mos aksiya topilmadi.")
-
-        # =========================
-        # DIAGNOSTICS
-        # =========================
-
-        st.subheader("🔎 Tekshiruv diagnostikasi")
-
-        st.dataframe(
-            pd.DataFrame(diagnostics),
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.caption(
-            f"Market Cap: ${min_cap_b:g}B – ${max_cap_b:g}B | "
-            f"Sektor: {', '.join(selected_sectors) if selected_sectors else 'All Sectors'} | "
-            "Yahoo Finance | Daily"
-        )
-
-    except Exception as e:
-
-        st.error(
-            f"Scanner xatoligi: {str(e)}"
-        )
-        
+st.divider()
+st.caption(
+    "Ma'lumot manbai: Yahoo Finance. 4H shamlar 1H ma'lumotlardan yig'iladi; "
+    "Yahoo intraday ma'lumotlari kechikishi yoki to'liq bo'lmasligi mumkin. "
+    "Bu scanner investitsion maslahat yoki kafolatlangan savdo signali emas."
+                )
