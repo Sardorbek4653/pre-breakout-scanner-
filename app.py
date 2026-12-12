@@ -3,27 +3,27 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-from yfinance import EquityQuery
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, time as dt_time, timedelta
-from zoneinfo import ZoneInfo
+from yfinance import EquityQuery
 
+# ==========================================
+# PAGE SETTINGS
+# ==========================================
 st.set_page_config(
-    page_title="US Stock Scanner",
+    page_title="US Pre-Breakout Scanner",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 US STOCK PRE-BREAKOUT SCANNER")
-st.caption("NASDAQ + NYSE | Large & Mid Cap | Sector Scanner | 4H")
+st.title("📈 US PRE-BREAKOUT SCANNER")
+st.caption("NASDAQ + NYSE | 4H Technical Scanner | Pre-Breakout & Breakout Signals")
 
-# ==================================================
-# SECTORS
-# ==================================================
-
+# ==========================================
+# CONSTANTS
+# ==========================================
 SECTORS = [
     "Technology",
-    "Semiconductors",
     "Healthcare",
     "Financial Services",
     "Industrials",
@@ -36,661 +36,496 @@ SECTORS = [
     "Real Estate"
 ]
 
-CAP_OPTIONS = {
-    "$1B - $5B": (1, 5),
-    "$5B - $10B": (5, 10),
-    "$10B - $20B": (10, 20),
-    "$20B - $50B": (20, 50),
-    "$50B - $100B": (50, 100),
-    "$100B+": (100, None),
-    "$1B+": (1, None)
-}
+WATCHLIST_DEFAULT = "MU,NVDA,AMD,MRVL,TER,FORM,QCOM,INTC,SNDK,ORCL"
 
-NY = ZoneInfo("America/New_York")
-
-
-# ==================================================
-# YAHOO FINANCE STOCK SCREENER
-# ==================================================
-
-def get_market_stocks(min_cap, max_cap, limit):
-
-    conditions = [
-        EquityQuery("gt", ["intradaymarketcap", min_cap * 1_000_000_000])
-    ]
-
-    if max_cap is not None:
-        conditions.append(
-            EquityQuery("lt", ["intradaymarketcap", max_cap * 1_000_000_000])
-        )
-
-    query = EquityQuery("and", conditions)
-
-    stocks = {}
-    offset = 0
-    page_size = 250
-
-    while len(stocks) < limit:
-
-        response = yf.screen(
-            query,
-            offset=offset,
-            size=min(page_size, limit - len(stocks)),
-            sortField="intradaymarketcap",
-            sortAsc=False
-        )
-
-        quotes = response.get("quotes", [])
-
-        if not quotes:
-            break
-
-        for item in quotes:
-
-            symbol = item.get("symbol")
-            market_cap = item.get("marketCap")
-            price = item.get("regularMarketPrice")
-
-            if not symbol or not market_cap or not price:
-                continue
-
-            if float(price) < 5:
-                continue
-
-            exchange = item.get("exchange", "")
-
-            if exchange not in ["NMS", "NGM", "NCM", "NYQ", "ASE"]:
-                continue
-
-            sector = item.get("sector", "Unknown")
-            industry = item.get("industry", "Unknown")
-
-            stocks[symbol] = {
-                "Ticker": symbol,
-                "Name": item.get("shortName", symbol),
-                "Market Cap ($B)": round(float(market_cap) / 1e9, 2),
-                "Price": round(float(price), 2),
-                "Sector": sector,
-                "Industry": industry,
-                "Exchange": exchange
-            }
-
-        offset += len(quotes)
-
-        if len(quotes) < page_size:
-            break
-
-        if offset >= 10000:
-            break
-
-    return list(stocks.values())
-
-
-# ==================================================
-# GET 4H CLOSED CANDLES
-# ==================================================
-
-def get_4h_data(symbol):
-
-    try:
-
-        ticker = yf.Ticker(symbol)
-
-        df = ticker.history(
-            period="60d",
-            interval="1h",
-            auto_adjust=True,
-            prepost=False
-        )
-
-        if df.empty:
-            return None
-
-        required = ["Open", "High", "Low", "Close", "Volume"]
-
-        if not all(c in df.columns for c in required):
-            return None
-
-        df = df[required].dropna(subset=["Close"])
-
-        if df.index.tz is None:
-            df.index = df.index.tz_localize(NY)
-        else:
-            df.index = df.index.tz_convert(NY)
-
-        now = datetime.now(NY)
-        candles = []
-
-        for day, group in df.groupby(df.index.date):
-
-            session = group[
-                (group.index.time >= dt_time(9, 30))
-                & (group.index.time < dt_time(13, 30))
-            ]
-
-            if len(session) < 4:
-                continue
-
-            session = session.iloc[:4]
-
-            candle_end = (
-                session.index[0].to_pydatetime()
-                + timedelta(hours=4)
-            )
-
-            if candle_end > now:
-                continue
-
-            candles.append({
-                "Date": session.index[0],
-                "Open": session["Open"].iloc[0],
-                "High": session["High"].max(),
-                "Low": session["Low"].min(),
-                "Close": session["Close"].iloc[-1],
-                "Volume": session["Volume"].sum()
-            })
-
-        if len(candles) < 25:
-            return None
-
-        result = pd.DataFrame(candles)
-        result = result.set_index("Date").sort_index()
-
-        return result
-
-    except Exception:
-        return None
-
-
-# ==================================================
-# RSI
-# ==================================================
-
-def calculate_rsi(series, period=14):
-
-    delta = series.diff()
-
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.rolling(period).mean()
-    avg_loss = loss.rolling(period).mean()
-
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-
-    return 100 - (100 / (1 + rs))
-
-
-# ==================================================
-# TECHNICAL ANALYSIS
-# ==================================================
-
-def analyze_stock(stock):
-
-    symbol = stock["Ticker"]
-
-    df = get_4h_data(symbol)
-
-    if df is None:
-        return None
-
-    try:
-
-        close = df["Close"]
-
-        price = float(close.iloc[-1])
-
-        ema20 = close.ewm(span=20, adjust=False).mean().iloc[-1]
-        ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
-
-        rsi = calculate_rsi(close).iloc[-1]
-
-        recent = df.tail(30)
-
-        # Kanalni oxirgi yopilgan shamdan oldingi
-        # 29 ta sham asosida hisoblash
-        history = recent.iloc[:-1]
-
-        x = np.arange(len(history))
-
-        upper_slope, upper_intercept = np.polyfit(
-            x, history["High"].values, 1
-        )
-
-        lower_slope, lower_intercept = np.polyfit(
-            x, history["Low"].values, 1
-        )
-
-        upper_now = (
-            upper_slope * len(history) + upper_intercept
-        )
-
-        lower_now = (
-            lower_slope * len(history) + lower_intercept
-        )
-
-        width = upper_now - lower_now
-
-        if width <= 0:
-            return None
-
-        upper_distance = (
-            (upper_now - price) / width
-        ) * 100
-
-        lower_distance = (
-            (price - lower_now) / width
-        ) * 100
-
-        slope = (upper_slope + lower_slope) / 2
-
-        if slope > price * 0.0005:
-            channel = "Ascending"
-        elif slope < -price * 0.0005:
-            channel = "Descending"
-        else:
-            channel = "Horizontal"
-
-        avg_volume = recent["Volume"].iloc[:-1].tail(20).mean()
-        current_volume = float(recent["Volume"].iloc[-1])
-
-        volume_ratio = (
-            current_volume / avg_volume
-            if avg_volume > 0 else 0
-        )
-
-        breakout = (
-            price > upper_now
-            and volume_ratio >= 1.3
-        )
-
-        pre_breakout = (
-            0 <= upper_distance <= 15
-            and volume_ratio >= 0.8
-        )
-
-        if breakout:
-            signal = "BREAKOUT"
-        elif pre_breakout:
-            signal = "PRE-BREAKOUT"
-        else:
-            signal = "WAIT"
-
-        return {
-            **stock,
-            "Price": round(price, 2),
-            "EMA20": round(float(ema20), 2),
-            "EMA50": round(float(ema50), 2),
-            "RSI": round(float(rsi), 2) if pd.notna(rsi) else None,
-            "Channel": channel,
-            "Upper Distance %": round(float(upper_distance), 2),
-            "Lower Distance %": round(float(lower_distance), 2),
-            "Volume Ratio": round(float(volume_ratio), 2),
-            "Trend": "BULLISH" if ema20 > ema50 else "BEARISH",
-            "Signal": signal,
-            "Last 4H Candle": str(df.index[-1])
-        }
-
-    except Exception:
-        return None
-
-
-# ==================================================
+# ==========================================
 # SIDEBAR
-# ==================================================
-
-st.sidebar.header("⚙️ SCANNER SETTINGS")
-
-cap_choice = st.sidebar.selectbox(
-    "Market Capitalization",
-    list(CAP_OPTIONS.keys()),
-    index=6
-)
-
-min_cap, max_cap = CAP_OPTIONS[cap_choice]
-
-selected_sectors = st.sidebar.multiselect(
-    "Select Sectors",
-    SECTORS,
-    default=["Technology", "Healthcare", "Semiconductors"]
-)
-
-scan_limit = st.sidebar.selectbox(
-    "Number of stocks",
-    [100, 250, 500, 1000, 2000],
-    index=2
-)
+# ==========================================
+st.sidebar.header("⚙️ Scanner Settings")
 
 min_price = st.sidebar.number_input(
-    "Minimum stock price ($)",
-    min_value=5.0,
+    "Minimal aksiya narxi ($)",
+    min_value=1.0,
+    max_value=1000.0,
     value=5.0,
     step=1.0
 )
 
-max_price = st.sidebar.number_input(
-    "Maximum stock price ($)",
-    min_value=5.0,
-    value=10000.0,
-    step=50.0
+cap_options = {
+    "$1B+": 1_000_000_000,
+    "$2B+": 2_000_000_000,
+    "$5B+": 5_000_000_000,
+    "$10B+": 10_000_000_000,
+    "$20B+": 20_000_000_000,
+    "$50B+": 50_000_000_000,
+    "$100B+": 100_000_000_000
+}
+
+cap_label = st.sidebar.selectbox(
+    "Minimal Market Cap",
+    list(cap_options.keys()),
+    index=0
+)
+min_cap = cap_options[cap_label]
+
+scan_limit = st.sidebar.select_slider(
+    "Skanerlanadigan aksiyalar soni",
+    options=[100, 250, 500, 750, 1000, 1500, 2000, 2500],
+    value=500
+)
+
+selected_sectors = st.sidebar.multiselect(
+    "Sektorlarni tanlang",
+    SECTORS,
+    default=SECTORS
 )
 
 min_volume_ratio = st.sidebar.slider(
-    "Minimum Volume Ratio",
-    0.1, 3.0, 0.8, 0.1
-)
-
-max_workers = st.sidebar.slider(
-    "Parallel Workers",
-    1, 6, 3
+    "Minimal Volume Ratio",
+    min_value=1.0,
+    max_value=5.0,
+    value=1.2,
+    step=0.1
 )
 
 watchlist_text = st.sidebar.text_area(
-    "My Watchlist",
-    "MU,NVDA,AMD,MRVL,TER,FORM,QCOM,INTC,SNDK,ORCL"
+    "Watchlist (tickerlar vergul bilan)",
+    value=WATCHLIST_DEFAULT,
+    height=100
 )
 
-watchlist = [
-    x.strip().upper()
-    for x in watchlist_text.replace("\n", ",").split(",")
-    if x.strip()
-]
-
-start = st.sidebar.button(
-    "🚀 START SCANNER",
+run_market = st.sidebar.button(
+    "🌎 BOZORNI SKANERLASH",
     type="primary",
     use_container_width=True
 )
 
+run_watchlist = st.sidebar.button(
+    "⭐ WATCHLIST SIGNAL",
+    use_container_width=True
+)
 
-# ==================================================
-# RUN SCANNER
-# ==================================================
+# ==========================================
+# YAHOO FINANCE MARKET SCREENER
+# ==========================================
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_market_stocks(minimum_cap, minimum_price, limit):
+    query = EquityQuery(
+        "and",
+        [
+            EquityQuery("gt", ["intradaymarketcap", minimum_cap]),
+            EquityQuery("gt", ["intradayprice", minimum_price])
+        ]
+    )
 
-if start:
+    all_quotes = []
+    offset = 0
 
-    if not selected_sectors:
-        st.error("Kamida bitta sektorni tanlang.")
-        st.stop()
+    while len(all_quotes) < limit:
+        size = min(250, limit - len(all_quotes))
 
-    if max_price < min_price:
-        st.error("Maximum price minimum price'dan katta bo'lishi kerak.")
-        st.stop()
+        result = yf.screen(
+            query,
+            offset=offset,
+            size=size,
+            sortField="intradaymarketcap",
+            sortAsc=False
+        )
 
-    st.header("1. MARKET STOCKS")
+        quotes = result.get("quotes", [])
 
+        if not quotes:
+            break
+
+        all_quotes.extend(quotes)
+        offset += len(quotes)
+
+        if len(quotes) < size:
+            break
+
+    rows = []
+
+    for item in all_quotes:
+        ticker = item.get("symbol")
+        if not ticker:
+            continue
+
+        rows.append({
+            "Ticker": ticker,
+            "Name": item.get("shortName", ticker),
+            "Price": item.get("regularMarketPrice"),
+            "Market Cap": item.get("marketCap"),
+            "Sector": item.get("sector", "")
+        })
+
+    df = pd.DataFrame(rows)
+
+    if df.empty:
+        return df
+
+    df = df.drop_duplicates("Ticker")
+    df["Price"] = pd.to_numeric(df["Price"], errors="coerce")
+    df["Market Cap"] = pd.to_numeric(df["Market Cap"], errors="coerce")
+
+    df = df[
+        (df["Price"] >= minimum_price) &
+        (df["Market Cap"] >= minimum_cap)
+    ]
+
+    return df.head(limit)
+
+
+# ==========================================
+# SECTOR LOOKUP
+# ==========================================
+def get_sector(ticker):
     try:
+        info = yf.Ticker(ticker).info
+        return info.get("sector", "Unknown")
+    except Exception:
+        return "Unknown"
 
-        with st.spinner("Yahoo Finance'dan aksiyalar olinmoqda..."):
 
-            stocks = get_market_stocks(
-                min_cap,
-                max_cap,
-                scan_limit
-            )
+def filter_sectors(df, sectors):
+    if df.empty:
+        return df
 
-        if not stocks:
-            st.error(
-                "Yahoo Finance aksiyalar bermadi. "
-                "Keyinroq qayta urinib ko'ring."
-            )
-            st.stop()
+    if not sectors:
+        return df.iloc[0:0]
 
-        market = pd.DataFrame(stocks)
+    result = df.copy()
 
-        # Narx filtri
-        market = market[
-            (market["Price"] >= min_price)
-            & (market["Price"] <= max_price)
-        ].copy()
+    missing = result["Sector"].isna() | (result["Sector"] == "")
 
-        # Sektor filtri
-        if "Semiconductors" in selected_sectors:
+    if missing.any():
+        symbols = result.loc[missing, "Ticker"].tolist()
+        sector_map = {}
 
-            semiconductor = market[
-                market["Industry"].astype(str).str.contains(
-                    "semiconductor", case=False, na=False
-                )
-            ]
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            futures = {
+                executor.submit(get_sector, symbol): symbol
+                for symbol in symbols
+            }
 
-        else:
-            semiconductor = pd.DataFrame()
+            for future in as_completed(futures):
+                symbol = futures[future]
+                try:
+                    sector_map[symbol] = future.result()
+                except Exception:
+                    sector_map[symbol] = "Unknown"
 
-        normal_sectors = [
-            s for s in selected_sectors
-            if s != "Semiconductors"
-        ]
-
-        if normal_sectors:
-            regular = market[
-                market["Sector"].isin(normal_sectors)
-            ]
-        else:
-            regular = pd.DataFrame()
-
-        market = pd.concat(
-            [regular, semiconductor]
-        ).drop_duplicates("Ticker")
-
-        # Watchlist aksiyalarini ham qo'shish
-        existing = set(market["Ticker"].tolist())
-
-        missing_watchlist = [
-            s for s in watchlist if s not in existing
-        ]
-
-        watchlist_stocks = []
-
-        for symbol in missing_watchlist:
-
-            try:
-                info = yf.Ticker(symbol).info
-
-                cap = info.get("marketCap", 0)
-                price = info.get("currentPrice") or info.get("regularMarketPrice", 0)
-
-                if not cap or not price:
-                    continue
-
-                if cap < min_cap * 1e9:
-                    continue
-
-                if max_cap is not None and cap > max_cap * 1e9:
-                    continue
-
-                if price < min_price or price > max_price:
-                    continue
-
-                watchlist_stocks.append({
-                    "Ticker": symbol,
-                    "Name": info.get("shortName", symbol),
-                    "Market Cap ($B)": round(cap / 1e9, 2),
-                    "Price": round(price, 2),
-                    "Sector": info.get("sector", "Unknown"),
-                    "Industry": info.get("industry", "Unknown"),
-                    "Exchange": info.get("exchange", "Unknown")
-                })
-
-            except Exception:
-                pass
-
-        if watchlist_stocks:
-            market = pd.concat([
-                market,
-                pd.DataFrame(watchlist_stocks)
-            ]).drop_duplicates("Ticker")
-
-        if market.empty:
-            st.warning("Tanlangan sektor va filtrlarga mos aksiyalar yo'q.")
-            st.stop()
-
-        st.success(
-            f"Tanlangan filtrlarga mos {len(market)} ta aksiya topildi."
+        result.loc[missing, "Sector"] = (
+            result.loc[missing, "Ticker"].map(sector_map)
         )
 
-        st.dataframe(
-            market,
-            use_container_width=True,
-            hide_index=True
+    return result[result["Sector"].isin(sectors)]
+
+
+# ==========================================
+# DOWNLOAD 4H DATA
+# ==========================================
+def get_4h_data(ticker):
+    try:
+        data = yf.download(
+            ticker,
+            period="730d",
+            interval="1h",
+            auto_adjust=True,
+            progress=False,
+            threads=False
         )
 
-    except Exception as e:
+        if data.empty:
+            return None
 
-        st.error(f"Market screener xatosi: {e}")
-        st.stop()
+        if isinstance(data.columns, pd.MultiIndex):
+            data.columns = data.columns.get_level_values(0)
 
-    # ==================================================
-    # TECHNICAL SCAN
-    # ==================================================
+        required = ["Open", "High", "Low", "Close", "Volume"]
 
-    st.header("2. TECHNICAL ANALYSIS")
+        if not all(col in data.columns for col in required):
+            return None
 
-    stocks_list = market.to_dict("records")
+        data = data[required].dropna()
 
+        # 1 soatlik shamlarni 4 soatlik shamga birlashtirish
+        data = data.resample("4h").agg({
+            "Open": "first",
+            "High": "max",
+            "Low": "min",
+            "Close": "last",
+            "Volume": "sum"
+        }).dropna()
+
+        if len(data) < 60:
+            return None
+
+        return data
+
+    except Exception:
+        return None
+
+
+# ==========================================
+# TECHNICAL ANALYSIS
+# ==========================================
+def analyze_stock(ticker):
+    data = get_4h_data(ticker)
+
+    if data is None or len(data) < 60:
+        return None
+
+    close = data["Close"]
+    volume = data["Volume"]
+
+    data["EMA20"] = close.ewm(span=20, adjust=False).mean()
+    data["EMA50"] = close.ewm(span=50, adjust=False).mean()
+
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(alpha=1/14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/14, adjust=False).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    data["RSI"] = 100 - (100 / (1 + rs))
+
+    data["Average Volume"] = volume.rolling(20).mean()
+    data["Volume Ratio"] = (
+        volume / data["Average Volume"].replace(0, np.nan)
+    )
+
+    # Oxirgi yopilgan shamdan oldingi 20 shamning maksimumi
+    data["Resistance"] = (
+        data["High"].shift(1).rolling(20).max()
+    )
+
+    last = data.iloc[-1]
+
+    price = float(last["Close"])
+    ema20 = float(last["EMA20"])
+    ema50 = float(last["EMA50"])
+    rsi = float(last["RSI"])
+    resistance = float(last["Resistance"])
+    volume_ratio = float(last["Volume Ratio"])
+
+    if not all(np.isfinite(x) for x in [
+        price, ema20, ema50, rsi, resistance, volume_ratio
+    ]):
+        return None
+
+    distance = ((resistance - price) / resistance) * 100
+
+    signal = "NO SIGNAL"
+
+    if price > resistance and volume_ratio >= 1.5:
+        signal = "BREAKOUT"
+
+    elif (
+        price < resistance
+        and distance >= 0
+        and distance <= 5
+        and ema20 > ema50
+        and rsi >= 50
+        and volume_ratio >= min_volume_ratio
+    ):
+        signal = "PRE-BREAKOUT"
+
+    elif ema20 > ema50 and rsi >= 50:
+        signal = "UPTREND"
+
+    return {
+        "Ticker": ticker,
+        "Price": round(price, 2),
+        "EMA20": round(ema20, 2),
+        "EMA50": round(ema50, 2),
+        "RSI": round(rsi, 1),
+        "Volume Ratio": round(volume_ratio, 2),
+        "Resistance": round(resistance, 2),
+        "Distance %": round(distance, 2),
+        "Signal": signal
+    }
+
+
+# ==========================================
+# SCAN FUNCTION
+# ==========================================
+def scan_tickers(tickers):
     results = []
     progress = st.progress(0)
     status = st.empty()
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    total = len(tickers)
 
-        futures = {
-            executor.submit(analyze_stock, stock): stock["Ticker"]
-            for stock in stocks_list
-        }
+    for i, ticker in enumerate(tickers):
+        status.write(f"Skanerlanmoqda: {ticker} ({i+1}/{total})")
 
-        for i, future in enumerate(as_completed(futures), 1):
+        result = analyze_stock(ticker)
 
-            try:
-                result = future.result()
+        if result:
+            results.append(result)
 
-                if result:
-                    results.append(result)
+        progress.progress((i + 1) / total)
 
-            except Exception:
-                pass
+    status.success("Skanerlash tugadi.")
+    progress.empty()
 
-            progress.progress(i / len(futures))
+    return pd.DataFrame(results)
 
-            status.write(
-                f"Tekshirildi: {i}/{len(futures)} | "
-                f"Muvaffaqiyatli: {len(results)}"
+
+# ==========================================
+# MARKET SCAN
+# ==========================================
+if run_market:
+    st.subheader("🌎 AQSH AKSIYALARI")
+
+    try:
+        with st.spinner("Yahoo Finance orqali aksiyalar qidirilmoqda..."):
+            market = get_market_stocks(
+                min_cap,
+                min_price,
+                scan_limit
             )
 
-    if not results:
-        st.error(
-            "4H tahlil uchun ma'lumot olinmadi. "
-            "Yahoo Finance interval cheklovlarini tekshiring."
+        if market.empty:
+            st.error(
+                "Aksiyalar topilmadi. Yahoo Finance so‘rovni cheklagan "
+                "bo‘lishi mumkin. Keyinroq qayta urinib ko‘ring."
+            )
+        else:
+            st.write(f"Topilgan aksiyalar: {len(market)}")
+
+            with st.spinner("Sektorlar tekshirilmoqda..."):
+                market = filter_sectors(market, selected_sectors)
+
+            if market.empty:
+                st.warning(
+                    "Tanlangan sektorlar bo‘yicha aksiyalar topilmadi."
+                )
+            else:
+                st.write(
+                    f"Tanlangan sektorlar bo‘yicha: {len(market)} ta aksiya"
+                )
+
+                tickers = market["Ticker"].tolist()
+
+                with st.spinner("4 soatlik texnik tahlil bajarilmoqda..."):
+                    results = scan_tickers(tickers)
+
+                if results.empty:
+                    st.warning("Texnik tahlil uchun yetarli ma’lumot topilmadi.")
+                else:
+                    results = results.merge(
+                        market[["Ticker", "Name", "Sector", "Market Cap"]],
+                        on="Ticker",
+                        how="left"
+                    )
+
+                    results = results.sort_values(
+                        ["Signal", "Volume Ratio"],
+                        ascending=[True, False]
+                    )
+
+                    st.success(
+                        f"Tahlil yakunlandi: {len(results)} ta aksiya"
+                    )
+
+                    col1, col2, col3 = st.columns(3)
+                    col1.metric(
+                        "BREAKOUT",
+                        len(results[results["Signal"] == "BREAKOUT"])
+                    )
+                    col2.metric(
+                        "PRE-BREAKOUT",
+                        len(results[results["Signal"] == "PRE-BREAKOUT"])
+                    )
+                    col3.metric(
+                        "UPTREND",
+                        len(results[results["Signal"] == "UPTREND"])
+                    )
+
+                    st.dataframe(
+                        results,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    signals = results[
+                        results["Signal"].isin(
+                            ["BREAKOUT", "PRE-BREAKOUT"]
+                        )
+                    ]
+
+                    st.subheader("🚨 Muhim signallar")
+
+                    if signals.empty:
+                        st.info("Hozircha BREAKOUT yoki PRE-BREAKOUT signali yo‘q.")
+                    else:
+                        st.dataframe(
+                            signals,
+                            use_container_width=True,
+                            hide_index=True
+                        )
+
+    except Exception as e:
+        st.error(f"Xatolik: {e}")
+        st.info(
+            "Yahoo Finance API yoki internet bilan bog‘liq muammo bo‘lishi mumkin."
         )
-        st.stop()
-
-    data = pd.DataFrame(results)
-
-    # ==================================================
-    # ALL ANALYZED STOCKS
-    # ==================================================
-
-    st.header("3. ALL ANALYZED STOCKS")
-
-    st.metric("Tahlil qilingan aksiyalar", len(data))
-
-    st.dataframe(
-        data.sort_values("Market Cap ($B)", ascending=False),
-        use_container_width=True,
-        hide_index=True
-    )
-
-    # ==================================================
-    # PRE-BREAKOUT
-    # ==================================================
-
-    st.header("4. 🔥 PRE-BREAKOUT / BREAKOUT")
-
-    candidates = data[
-        (
-            (data["Upper Distance %"] >= 0)
-            & (data["Upper Distance %"] <= 15)
-            & (data["Volume Ratio"] >= min_volume_ratio)
-            & (data["Trend"] == "BULLISH")
-        )
-        | (data["Signal"] == "BREAKOUT")
-    ].copy()
-
-    candidates = candidates.sort_values(
-        "Upper Distance %",
-        ascending=True
-    )
-
-    st.metric("Topilgan signallar", len(candidates))
-
-    st.dataframe(
-        candidates,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    # ==================================================
-    # WATCHLIST
-    # ==================================================
-
-    st.header("5. ⭐ MY WATCHLIST")
-
-    my_stocks = data[
-        data["Ticker"].isin(watchlist)
-    ].copy()
-
-    st.metric("Watchlist natijalari", len(my_stocks))
-
-    st.dataframe(
-        my_stocks,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    # ==================================================
-    # DOWNLOAD
-    # ==================================================
-
-    st.header("6. DOWNLOAD")
-
-    st.download_button(
-        "Download All Stocks",
-        data.to_csv(index=False).encode("utf-8"),
-        "all_stocks.csv",
-        "text/csv"
-    )
-
-    st.download_button(
-        "Download Signals",
-        candidates.to_csv(index=False).encode("utf-8"),
-        "breakout_signals.csv",
-        "text/csv"
-    )
-
-    st.download_button(
-        "Download Watchlist",
-        my_stocks.to_csv(index=False).encode("utf-8"),
-        "watchlist.csv",
-        "text/csv"
-    )
-
-    st.success("Scanner tugadi!")
 
 
-else:
+# ==========================================
+# WATCHLIST SCAN
+# ==========================================
+if run_watchlist:
+    st.subheader("⭐ WATCHLIST SIGNAL")
 
-    st.info("Chap tomondan sektor va Market Cap tanlang, so'ng START SCANNER bosing.")
+    tickers = [
+        x.strip().upper()
+        for x in watchlist_text.replace("\n", ",").split(",")
+        if x.strip()
+    ]
 
-    st.subheader("Scanner imkoniyatlari")
+    tickers = list(dict.fromkeys(tickers))
 
-    st.write("""
-    - $1B dan yuqori kompaniyalar
-    - Penny stocks chiqarib tashlanadi
-    - Market Cap bo'yicha filtr
-    - 12 ta sektor tanlash imkoniyati
-    - 4H texnik tahlil
-    - EMA20 / EMA50
-    - RSI
-    - Pre-Breakout / Breakout
-    - Alohida Watchlist
-    """)
-    
+    if not tickers:
+        st.warning("Watchlist bo‘sh.")
+    else:
+        with st.spinner("Watchlist aksiyalari tahlil qilinmoqda..."):
+            results = scan_tickers(tickers)
+
+        if results.empty:
+            st.warning("Watchlist bo‘yicha ma’lumot topilmadi.")
+        else:
+            st.dataframe(
+                results,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            signals = results[
+                results["Signal"].isin(["BREAKOUT", "PRE-BREAKOUT"])
+            ]
+
+            st.subheader("🚨 WATCHLIST SIGNALLARI")
+
+            if signals.empty:
+                st.info("Hozircha Watchlist ichida kuchli signal yo‘q.")
+            else:
+                st.dataframe(
+                    signals,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+
+# ==========================================
+# FOOTER
+# ==========================================
+st.divider()
+st.caption(
+    "US PRE-BREAKOUT SCANNER | Ma’lumotlar Yahoo Finance’dan olinadi. "
+    "Bu texnik indikatorlar asosidagi kuzatuv vositasi, "
+    "investitsiya tavsiyasi emas."
+)
